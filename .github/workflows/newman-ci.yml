@@ -85,14 +85,48 @@ jobs:
             --insecure \
             --color on || true
 
+      - name: Trim report for QA Command Center
+        run: |
+          if [ ! -f reports/newman.json ]; then
+            echo "Newman did not produce reports/newman.json"
+            exit 1
+          fi
+          node -e "
+            const fs   = require('fs');
+            const r    = JSON.parse(fs.readFileSync('reports/newman.json'));
+            const pick = (o, keys) => o ? Object.fromEntries(keys.filter(k => o[k] !== undefined).map(k => [k, o[k]])) : undefined;
+            const slim = {
+              collection:  { info: pick(r.collection && r.collection.info, ['_postman_id', 'id', 'name']) },
+              environment: { name: r.environment && r.environment.name },
+              run: {
+                timings: pick(r.run.timings, ['started', 'completed', 'responseAverage']),
+                executions: r.run.executions.map(ex => ({
+                  item:     { name: ex.item && ex.item.name },
+                  request:  { method: ex.request && ex.request.method, url: ex.request && ex.request.url },
+                  response: pick(ex.response, ['code', 'responseTime']),
+                  requestError: ex.requestError ? { code: ex.requestError.code, message: ex.requestError.message } : undefined,
+                  assertions: (ex.assertions || []).map(a => ({
+                    assertion: a.assertion,
+                    skipped:   a.skipped,
+                    error:     a.error ? { name: a.error.name, message: a.error.message } : undefined
+                  }))
+                }))
+              }
+            };
+            fs.writeFileSync('reports/newman-qcc.json', JSON.stringify(slim));
+            const mb = f => (fs.statSync(f).size / 1024 / 1024).toFixed(2) + ' MB';
+            console.log('Full report:    ' + mb('reports/newman.json'));
+            console.log('Trimmed report: ' + mb('reports/newman-qcc.json'));
+          "
+
       - name: Send results to QA Command Center
         env:
           QCC_URL: ${{ secrets.QCC_URL }}
           QCC_PROJECT_ID: ${{ secrets.QCC_PROJECT_ID }}
           QCC_PROJECT_KEY: ${{ secrets.QCC_PROJECT_KEY }}
         run: |
-          if [ ! -f reports/newman.json ]; then
-            echo "Newman did not produce reports/newman.json"
+          if [ ! -f reports/newman-qcc.json ]; then
+            echo "Trimmed report reports/newman-qcc.json is missing"
             exit 1
           fi
           HTTP_STATUS=$(curl -s -o qcc_response.json -w "%{http_code}" \
@@ -100,7 +134,7 @@ jobs:
             -X POST "$QCC_URL/api/v1/projects/$QCC_PROJECT_ID/api-testing/runs/import" \
             -H "X-Project-Key: $QCC_PROJECT_KEY" \
             -H "ngrok-skip-browser-warning: true" \
-            -F "file=@reports/newman.json" \
+            -F "file=@reports/newman-qcc.json" \
             -F "trigger=${{ github.event_name == 'schedule' && 'SCHEDULED' || 'CI' }}" \
             -F "ciRunUrl=${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}")
           echo "QA Command Center upload status: $HTTP_STATUS"
@@ -110,10 +144,10 @@ jobs:
             exit 1
           fi
 
-      - name: Keep JSON report if the upload failed
+      - name: Keep trimmed report if the upload failed
         if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: FLW-API-Newman-JSON-Run-${{ github.run_number }}
-          path: reports/newman.json
+          path: reports/newman-qcc.json
           retention-days: 7
